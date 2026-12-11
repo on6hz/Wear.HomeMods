@@ -1,9 +1,12 @@
 package com.on6hz.crowntilesremap;
 
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
+import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.VibrationAttributes;
@@ -15,12 +18,17 @@ import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.TouchDelegate;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -50,6 +58,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
             "com.google.wear.services.tiles.store.TileStoreImpl";
     private static final String TILES_STATE_WRITER =
             "com.google.wear.services.tiles.companion.writer.TilesStateWriter";
+    private static final String CONTENT_DESC_LABELS_EVENT =
+            "com.google.android.clockwork.sysui.events.ContentDescriptionLabelsEvent";
     private static final int MAX_TILE_COUNT_OVERRIDE = 99;
     private static final int KEYCODE_STEM_PRIMARY = 264;
 
@@ -89,6 +99,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private boolean watchFaceLongPressHandled;
     private boolean watchFaceTouchTracking;
     private boolean watchFaceTouchPassthrough;
+    private volatile List<Rect> watchFaceComplicationRects = Collections.emptyList();
+    private Field labelRectField;
+    private Field labelTapIntentField;
     private boolean backTileKeyDown;
     private boolean drawerKeyDown;
     private boolean leftTileKeyDown;
@@ -113,6 +126,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
         boolean resolved = false;
         int root;
         int carousel;
+        int watchFaceOverlay;
+        int lowerWatchFaceOverlayZone;
         int ongoingActivityIcon;
         int trayContainer;
         int quickActionsTray;
@@ -128,6 +143,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
             }
             root = res.getIdentifier("root", "id", SYSUI_PKG);
             carousel = res.getIdentifier("carousel", "id", SYSUI_PKG);
+            watchFaceOverlay = res.getIdentifier("watchface_overlay", "id", SYSUI_PKG);
+            lowerWatchFaceOverlayZone = res.getIdentifier("lower_watchfaceoverlay_zone", "id", SYSUI_PKG);
             ongoingActivityIcon = res.getIdentifier("ongoing_activity_icon", "id", SYSUI_PKG);
             trayContainer = res.getIdentifier("trayview_container", "id", SYSUI_PKG);
             quickActionsTray = res.getIdentifier("quickactions_tray", "id", SYSUI_PKG);
@@ -599,6 +616,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
 
         hookSysUiKeys(sysUiCls);
         hookSysUiHomeIntent(sysUiCls);
+        hookWatchFaceComplicationLabels(classLoader);
         hookWatchFaceTouch(sysUiCls);
         emptyNotificationDateHook.install(classLoader, new EmptyNotificationDateHook.AppLaunchCallback() {
             @Override
@@ -1238,6 +1256,68 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return true;
     }
 
+    private void hookWatchFaceComplicationLabels(ClassLoader classLoader) {
+        try {
+            Class<?> eventCls = XposedHelpers.findClass(CONTENT_DESC_LABELS_EVENT, classLoader);
+            XposedBridge.hookAllConstructors(eventCls, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    updateWatchFaceComplicationRects(param.args);
+                }
+            });
+            Log.i(TAG, "Hooking watch-face complication labels on " + eventCls.getName());
+        } catch (Throwable t) {
+            Log.w(TAG, "Watch-face complication label hook unavailable: " + t);
+        }
+    }
+
+    private void updateWatchFaceComplicationRects(Object[] ctorArgs) {
+        if (ctorArgs == null) return;
+        Object[] labels = null;
+        for (Object arg : ctorArgs) {
+            if (arg instanceof Object[]) {
+                labels = (Object[]) arg;
+                break;
+            }
+        }
+        if (labels == null || labels.length == 0) {
+            watchFaceComplicationRects = Collections.emptyList();
+            return;
+        }
+        List<Rect> rects = new ArrayList<>();
+        for (Object label : labels) {
+            if (label == null) continue;
+            try {
+                if (labelRectField == null || labelTapIntentField == null) {
+                    for (Field f : label.getClass().getDeclaredFields()) {
+                        if (Rect.class.equals(f.getType())) {
+                            f.setAccessible(true);
+                            labelRectField = f;
+                        } else if (PendingIntent.class.equals(f.getType())) {
+                            f.setAccessible(true);
+                            labelTapIntentField = f;
+                        }
+                    }
+                }
+                if (labelRectField == null || labelTapIntentField == null) continue;
+                Object tapIntent = labelTapIntentField.get(label);
+                Object rectObj = labelRectField.get(label);
+                if (tapIntent != null && rectObj instanceof Rect) {
+                    Rect r = (Rect) rectObj;
+                    if (!r.isEmpty()) {
+                        rects.add(new Rect(r));
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Skip malformed label entries.
+            }
+        }
+        watchFaceComplicationRects = rects.isEmpty() ? Collections.emptyList() : rects;
+        if (!rects.isEmpty()) {
+            Log.i(TAG, "Updated tappable watch-face complications count=" + rects.size());
+        }
+    }
+
     private void hookWatchFaceTouch(Class<?> sysUiCls) {
         if (touchHookInstalled) return;
         Class<?> touchCls = findDeclaringClass(sysUiCls, "dispatchTouchEvent", MotionEvent.class);
@@ -1248,12 +1328,15 @@ public final class HookEntry implements IXposedHookLoadPackage {
                         Activity activity = asSysUiActivity(param.thisObject);
                         if (activity == null) return;
                         MotionEvent ev = (MotionEvent) param.args[0];
-                        if (handleWatchFaceTouchEvent(activity, ev)) param.setResult(Boolean.TRUE);
+                        if (handleWatchFaceTouchBefore(activity, ev)) param.setResult(Boolean.TRUE);
                     }
 
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         Activity activity = asSysUiActivity(param.thisObject);
                         MotionEvent ev = activity == null ? null : (MotionEvent) param.args[0];
+                        if (activity != null && ev != null) {
+                            handleWatchFaceTouchAfter(activity, ev);
+                        }
                         if (ev != null && (ev.getActionMasked() == MotionEvent.ACTION_UP
                                 || ev.getActionMasked() == MotionEvent.ACTION_CANCEL)) {
                             scheduleAutoRotationMarkerRefresh(activity, AUTO_ROTATION_MARKER_REFRESH_MS);
@@ -1264,7 +1347,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         Log.i(TAG, "Hooking watch-face background tap/hold");
     }
 
-    private boolean handleWatchFaceTouchEvent(Activity activity, MotionEvent ev) {
+    private boolean handleWatchFaceTouchBefore(Activity activity, MotionEvent ev) {
         if (ev == null) return false;
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
@@ -1275,58 +1358,229 @@ public final class HookEntry implements IXposedHookLoadPackage {
             if (root == null) {
                 Log.i(TAG, "Touch ignored: not idle watch face");
                 watchFaceTouchTracking = false;
+                watchFaceTouchPassthrough = false;
                 return false;
             }
-            watchFaceTouchTracking = true;
-            View ongoing = findChildById(root, ids.ongoingActivityIcon);
-            if (isPointInside(ongoing, ev.getX(), ev.getY(), root)) {
+            if (isWatchFaceInteractiveTarget(root, ev.getX(), ev.getY())) {
                 watchFaceTouchPassthrough = true;
                 watchFaceTouchTracking = false;
                 return false;
             }
             watchFaceTouchPassthrough = false;
+            watchFaceTouchTracking = true;
             watchFaceDownX = ev.getX(); watchFaceDownY = ev.getY();
             watchFaceDownAt = ev.getEventTime(); watchFaceLongPressHandled = false;
             return false;
         }
         if (watchFaceTouchPassthrough) {
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) watchFaceTouchPassthrough = false;
             return false;
         }
         if (!watchFaceTouchTracking) return false;
         if (action == MotionEvent.ACTION_MOVE) {
+            float slop = Math.max(18f, ViewConfiguration.get(activity).getScaledTouchSlop());
             float dx = ev.getX() - watchFaceDownX, dy = ev.getY() - watchFaceDownY;
-            if (dx * dx + dy * dy > 18f * 18f) { watchFaceTouchTracking = false; return false; }
+            if (dx * dx + dy * dy > slop * slop) { watchFaceTouchTracking = false; return false; }
             if (!watchFaceLongPressHandled && ev.getEventTime() - watchFaceDownAt >= getLongPressTimeoutMs(activity)) {
-                watchFaceLongPressHandled = openTray(findById(activity, ids.root), ids.quickActionsTray, "QS panel");
-                if (watchFaceLongPressHandled) return false;
-            }
-            return false;
-        }
-        if (action == MotionEvent.ACTION_UP) {
-            boolean held = watchFaceLongPressHandled || ev.getEventTime() - watchFaceDownAt >= getLongPressTimeoutMs(activity);
-            watchFaceTouchTracking = false;
-            if (held) {
-                if (!watchFaceLongPressHandled) {
-                    boolean opened = openTray(findById(activity, ids.root), ids.quickActionsTray, "QS panel");
-                    Log.i(TAG, "Long press -> QS opened=" + opened);
+                View root = getWatchFaceRootIfIdle(activity);
+                if (root != null) {
+                    watchFaceLongPressHandled = openTray(root, ids.quickActionsTray, "QS panel");
+                    if (watchFaceLongPressHandled) return false;
                 }
-                return false;
             }
-            boolean opened = openTray(findById(activity, ids.root), ids.trayContainer, "notification panel");
-            Log.i(TAG, "Tap -> notifications opened=" + opened);
             return false;
         }
-        if (action == MotionEvent.ACTION_CANCEL) { watchFaceTouchTracking = false; return false; }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            watchFaceTouchTracking = false;
+            watchFaceTouchPassthrough = false;
+            return false;
+        }
         return false;
     }
 
-    private boolean isPointInside(View target, float x, float y, View eventRoot) {
-        if (target == null || !target.isShown()) return false;
-        int[] targetLoc = new int[2], rootLoc = new int[2];
+    private void handleWatchFaceTouchAfter(Activity activity, MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (!watchFaceTouchTracking) return;
+            View root = findById(activity, ids.root);
+            View overlay = root == null ? null : findChildById(root, ids.watchFaceOverlay);
+            if (overlay != null && hasPressedClickableView(overlay, overlay)) {
+                Log.i(TAG, "Touch passthrough: watchface overlay view became pressed on DOWN");
+                watchFaceTouchPassthrough = true;
+                watchFaceTouchTracking = false;
+            }
+            return;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            watchFaceTouchTracking = false;
+            watchFaceTouchPassthrough = false;
+            return;
+        }
+        if (action != MotionEvent.ACTION_UP) return;
+
+        if (watchFaceTouchPassthrough) {
+            watchFaceTouchPassthrough = false;
+            watchFaceTouchTracking = false;
+            return;
+        }
+        if (!watchFaceTouchTracking) return;
+        watchFaceTouchTracking = false;
+
+        boolean held = watchFaceLongPressHandled
+                || ev.getEventTime() - watchFaceDownAt >= getLongPressTimeoutMs(activity);
+        if (held) {
+            if (!watchFaceLongPressHandled) {
+                View root = getWatchFaceRootIfIdle(activity);
+                if (root != null) {
+                    boolean opened = openTray(root, ids.quickActionsTray, "QS panel");
+                    Log.i(TAG, "Long press -> QS opened=" + opened);
+                }
+            }
+            return;
+        }
+
+        View root = getWatchFaceRootIfIdle(activity);
+        if (root == null) {
+            Log.i(TAG, "Tap ignored after dispatch: SysUi left idle watch face");
+            return;
+        }
+        boolean opened = openTray(root, ids.trayContainer, "notification panel");
+        Log.i(TAG, "Tap -> notifications opened=" + opened);
+    }
+
+    private boolean isWatchFaceInteractiveTarget(View root, float x, float y) {
+        int[] rootLoc = new int[2];
+        root.getLocationOnScreen(rootLoc);
+        float sx = x + rootLoc[0];
+        float sy = y + rootLoc[1];
+
+        List<Rect> complications = watchFaceComplicationRects;
+        int ix = Math.round(sx);
+        int iy = Math.round(sy);
+        for (int i = 0; i < complications.size(); i++) {
+            Rect r = complications.get(i);
+            if (r.contains(ix, iy)) {
+                Log.i(TAG, "Touch passthrough: complication rect=" + r);
+                return true;
+            }
+        }
+
+        View overlay = findChildById(root, ids.watchFaceOverlay);
+        if (overlay != null && hitsOverlayInteractiveOrDelegate(overlay, overlay, sx, sy)) {
+            return true;
+        }
+
+        // Fallback if watchface_overlay ID is absent on another Wear OS build.
+        View ongoing = findChildById(root, ids.ongoingActivityIcon);
+        if (ongoing != null && ongoing.isShown() && ongoing.isEnabled()) {
+            if (isPointInsideScreen(ongoing, sx, sy)) {
+                Log.i(TAG, "Touch passthrough: ongoing_activity_icon direct hit");
+                return true;
+            }
+            if (ongoing.getParent() instanceof View
+                    && hitsTouchDelegate((View) ongoing.getParent(), sx, sy)) {
+                Log.i(TAG, "Touch passthrough: ongoing_activity_icon parent TouchDelegate");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hitsOverlayInteractiveOrDelegate(View view, View overlayRoot, float sx, float sy) {
+        if (view == null || !view.isShown() || view.getAlpha() <= 0.05f) {
+            return false;
+        }
+        if (view != overlayRoot && view.isEnabled()
+                && (view.isClickable() || view.isLongClickable())
+                && isPointInsideScreen(view, sx, sy)) {
+            Log.i(TAG, "Touch passthrough: clickable view=" + view.getClass().getSimpleName()
+                    + " id=0x" + Integer.toHexString(view.getId()));
+            return true;
+        }
+        if (view.getTouchDelegate() != null && hasShownClickableDescendant(view, view)
+                && hitsTouchDelegate(view, sx, sy)) {
+            Log.i(TAG, "Touch passthrough: TouchDelegate on " + view.getClass().getSimpleName()
+                    + " id=0x" + Integer.toHexString(view.getId()));
+            return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (hitsOverlayInteractiveOrDelegate(group.getChildAt(i), overlayRoot, sx, sy)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hitsTouchDelegate(View host, float sx, float sy) {
+        TouchDelegate td = host.getTouchDelegate();
+        if (td == null) return false;
+        try {
+            AccessibilityNodeInfo.TouchDelegateInfo info = td.getTouchDelegateInfo();
+            if (info == null) return false;
+            int[] hostLoc = new int[2];
+            host.getLocationOnScreen(hostLoc);
+            int lx = Math.round(sx - hostLoc[0]);
+            int ly = Math.round(sy - hostLoc[1]);
+            int count = info.getRegionCount();
+            for (int i = 0; i < count; i++) {
+                Region region = info.getRegionAt(i);
+                if (region != null) {
+                    Rect bounds = region.getBounds();
+                    if (bounds.contains(lx, ly)) {
+                        Log.i(TAG, "TouchDelegate hit bounds=" + bounds + " local=" + lx + "," + ly);
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "TouchDelegate hit check failed", t);
+        }
+        return false;
+    }
+
+    private boolean hasShownClickableDescendant(View view, View skipSelf) {
+        if (view == null || !view.isShown() || view.getAlpha() <= 0.05f) return false;
+        if (view != skipSelf && view.isEnabled()
+                && (view.isClickable() || view.isLongClickable())
+                && view.getWidth() > 0 && view.getHeight() > 0) {
+            return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (hasShownClickableDescendant(group.getChildAt(i), skipSelf)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasPressedClickableView(View view, View overlayRoot) {
+        if (view == null || !view.isShown()) return false;
+        if (view != overlayRoot && view.isPressed() && view.isEnabled()
+                && (view.isClickable() || view.isLongClickable())) {
+            return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (hasPressedClickableView(group.getChildAt(i), overlayRoot)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isPointInsideScreen(View target, float sx, float sy) {
+        if (target == null || !target.isShown() || target.getWidth() <= 0 || target.getHeight() <= 0) {
+            return false;
+        }
+        int[] targetLoc = new int[2];
         target.getLocationOnScreen(targetLoc);
-        eventRoot.getLocationOnScreen(rootLoc);
-        float sx = x + rootLoc[0], sy = y + rootLoc[1];
         return sx >= targetLoc[0] && sx < targetLoc[0] + target.getWidth()
                 && sy >= targetLoc[1] && sy < targetLoc[1] + target.getHeight();
     }
